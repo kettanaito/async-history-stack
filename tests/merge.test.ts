@@ -84,3 +84,19 @@ it('produces an entry if at least one child entry was not skipped', async () => 
   expect(writer.word).toBe('1')
   await expect.soft(history.redo()).resolves.toBe(false)
 })
+
+it('reverts the applied child entries if a later child entry throws', async () => {
+  const history = new HistoryStack({ limit: 5 })
+  const writer = createTypewriter()
+
+  await expect(
+    history.push(
+      history.merge(writer.type('1'), writer.type('2'), () => {
+        throw new Error('boom')
+      }),
+    ),
+  ).rejects.toThrow('boom')
+
+  expect(writer.word, 'Must not keep a partially applied change').toBe('')
+  expect(history.size).toBe(0)
+})

@@ -196,24 +196,7 @@ export class HistoryStack {
     return async ({ signal }) => {
       const reverts: Array<HistoryStackRevertFunction> = []
 
-      for (const applyFn of applyFns) {
-        if (signal.aborted) {
-          break
-        }
-
-        const revertFn = await applyFn({ signal })
-
-        if (revertFn != null) {
-          reverts.push(revertFn)
-        }
-      }
-
-      // Skip the merged entry if none of its children produced a change.
-      if (reverts.length === 0) {
-        return null
-      }
-
-      return async ({ signal }) => {
+      const revertMerged: HistoryStackRevertFunction = async ({ signal }) => {
         /**
          * @note Revert the changes in the same, NOT reversed order.
          * This ensures that order-sensitive operations are reverted correctly
@@ -227,6 +210,31 @@ export class HistoryStack {
           await reverts[i]({ signal })
         }
       }
+
+      try {
+        for (const applyFn of applyFns) {
+          if (signal.aborted) {
+            break
+          }
+
+          const revertFn = await applyFn({ signal })
+
+          if (revertFn != null) {
+            reverts.push(revertFn)
+          }
+        }
+      } catch (error) {
+        // A failed merge must not leave its applied children behind.
+        await revertMerged({ signal })
+        throw error
+      }
+
+      // Skip the merged entry if none of its children produced a change.
+      if (reverts.length === 0) {
+        return null
+      }
+
+      return revertMerged
     }
   }
 
