@@ -35,6 +35,12 @@ export class HistoryStack {
   #onChange?: () => void
 
   constructor(init: HistoryStackInit) {
+    invariant(
+      init.limit >= 1,
+      'Failed to create a history stack: expected "limit" to be a positive number but got %s',
+      init.limit,
+    )
+
     this.#size = init.limit
     this.#batchWindow = init.autoMergeWithin ?? 0
     this.#onChange = init.onChange
