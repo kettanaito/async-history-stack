@@ -84,9 +84,16 @@ await historyStack.push(async ({ signal }) => {
 
 Both the apply and revert functions can be synchronous and asynchronous. Both functions also accept a `signal` that will be aborted when a change transition is cancelled (e.g. when reverting the change while apply is in progress). Utilize this by providing the `signal` to the APIs that natively support it, like `fetch` or web streams, and listen to its `signal.aborted` to abort your custom logic otherwise.
 
+When a pending undo is interrupted by a redo (or vice versa), the pending function is aborted and the opposite command waits for it to settle:
+
+- If the function _throws_ once aborted (e.g. a rejected `fetch` or `signal.throwIfAborted()`), it is treated as cancelled. Undo whatever it has partially done before throwing. Nothing else is called.
+- If the function runs to the end regardless, it is treated as completed and gets reverted (or re-applied) once.
+
 #### `.merge()`
 
 Merge multiple history entries into one. Handy for expressing complex changes that must be applied/reverted as a single entry.
+
+A merged entry never leaves a partial change behind: if one of its functions throws or the entry is aborted mid-way, the functions already applied are reverted. Reverting a merged entry always runs to the end and cannot be aborted.
 
 ```ts
 await historyStack.push(

@@ -202,36 +202,36 @@ export class HistoryStack {
     return async ({ signal }) => {
       const reverts: Array<HistoryStackRevertFunction> = []
 
-      const revertMerged: HistoryStackRevertFunction = async ({ signal }) => {
+      const revertMerged = async () => {
+        /**
+         * @note Merged changes are reverted as a whole. Never abort
+         * the revert mid-way since that leaves a partial change behind.
+         */
+        const { signal } = new AbortController()
+
         /**
          * @note Revert the changes in the same, NOT reversed order.
          * This ensures that order-sensitive operations are reverted correctly
          * (e.g. first applied -> first reversed).
          */
         for (let i = 0; i < reverts.length; i++) {
-          if (signal.aborted) {
-            break
-          }
-
           await reverts[i]({ signal })
         }
       }
 
       try {
         for (const applyFn of applyFns) {
-          if (signal.aborted) {
-            break
-          }
-
           const revertFn = await applyFn({ signal })
 
           if (revertFn != null) {
             reverts.push(revertFn)
           }
+
+          signal.throwIfAborted()
         }
       } catch (error) {
-        // A failed merge must not leave its applied children behind.
-        await revertMerged({ signal })
+        // A failed or aborted merge must not leave its applied children behind.
+        await revertMerged()
         throw error
       }
 
@@ -382,7 +382,21 @@ export class HistoryStack {
     }
 
     const chain: ExecutionChain = { aborted: false, activeEntry: entry }
-    const promise = command === 'apply' ? entry.apply() : entry.revert()
+    const execute = async () => {
+      if (chain.aborted) {
+        return false
+      }
+
+      return command === 'apply' ? entry.apply() : entry.revert()
+    }
+
+    /**
+     * @note Let the aborted execution settle first so the opposite
+     * commands never overlap and act on what has actually happened.
+     */
+    const promise = this.#pendingExecution
+      ? this.#pendingExecution.promise.then(execute, execute)
+      : execute()
     this.#trackExecution({ command, entry, promise, chain })
 
     promise.then(
@@ -521,6 +535,11 @@ class HistoryStackEntry {
   #applyFn: HistoryStackApplyFunction
   #revertFn: HistoryStackRevertFunction | null
 
+  /**
+   * Whether the latest apply/revert was aborted and still ran to the end.
+   * Such a function is treated as completed by the opposite command.
+   * A function that throws when aborted has cancelled itself instead.
+   */
   public aborted: boolean
   public readyState: HistoryStackReadyState
   public onReadyStateChange?: (this: HistoryStackEntry) => void
@@ -587,11 +606,24 @@ class HistoryStackEntry {
     await Promise.try(async () => {
       return this.#applyFn({ signal: controller.signal })
     })
-      .then((revertFn) => {
-        this.#revertFn = revertFn
-      })
+      .then(
+        (revertFn) => {
+          if (!controller.signal.aborted) {
+            this.#revertFn = revertFn
+            return
+          }
+
+          // An aborted apply that produced no change has cancelled itself.
+          if (revertFn == null) {
+            this.aborted = false
+          }
+        },
+        (error) => {
+          this.#cancel(controller.signal, error)
+        },
+      )
       .finally(async () => {
-        if (this.#revertFn == null) {
+        if (this.#revertFn == null && !controller.signal.aborted) {
           controller.signal.removeEventListener('abort', abortListener)
           pendingResult.resolve(!controller.signal.aborted)
           this.#setReadyState(HistoryStackEntry.DONE)
@@ -661,19 +693,35 @@ class HistoryStackEntry {
 
     await Promise.try(async () => {
       return revertFn({ signal: controller.signal })
-    }).finally(() => {
-      if (!controller.signal.aborted) {
-        this.applied = false
-      }
-
-      pendingResult.resolve(!controller.signal.aborted)
-
-      if (this.#controller === controller) {
-        this.#controller = null
-      }
     })
+      .catch((error) => {
+        this.#cancel(controller.signal, error)
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          this.applied = false
+        }
+
+        pendingResult.resolve(!controller.signal.aborted)
+
+        if (this.#controller === controller) {
+          this.#controller = null
+        }
+      })
 
     return pendingResult.promise
+  }
+
+  /**
+   * Treat the function that threw after being aborted as cancelled:
+   * its change never happened so there is nothing to undo or redo.
+   */
+  #cancel(signal: AbortSignal, error: unknown): void {
+    if (!signal.aborted) {
+      throw error
+    }
+
+    this.aborted = false
   }
 
   #setReadyState(nextReadyState: HistoryStackReadyState): void {
