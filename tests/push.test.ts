@@ -1,3 +1,4 @@
+import { setTimeout } from 'node:timers/promises'
 import { HistoryStack } from '../src/history-stack'
 import { createTypewriter } from './utils'
 
@@ -49,4 +50,35 @@ it('removes the entry whose apply function throws from the history', async () =>
     history.undo(),
     'Must have nothing to undo past the only valid entry',
   ).resolves.toBe(false)
+})
+
+it('keeps the entry whose pending undo was aborted by a push', async () => {
+  const history = new HistoryStack({ limit: 5 })
+  const writer = createTypewriter()
+
+  await history.push(async (args) => {
+    const revert = await writer.type('1')(args)
+
+    return async (args) => {
+      await setTimeout(10)
+
+      if (!args.signal.aborted) {
+        await revert?.(args)
+      }
+    }
+  })
+
+  // Push a new change while the undo is still pending.
+  const pendingUndo = history.undo()
+  await history.push(writer.type('2'))
+
+  await expect(pendingUndo, 'Must abort the pending undo').resolves.toBe(false)
+  expect(writer.word).toBe('12')
+  expect(history.size).toBe(2)
+
+  // The entry whose undo was aborted is still applied and can be undone.
+  await expect.soft(history.undo()).resolves.toBe(true)
+  expect(writer.word).toBe('1')
+  await expect.soft(history.undo()).resolves.toBe(true)
+  expect(writer.word).toBe('')
 })

@@ -278,6 +278,14 @@ export class HistoryStack {
       }
     }
 
+    /**
+     * @note This push aborts any pending undos. Forget their optimistic
+     * position so only the entries actually reverted get discarded.
+     */
+    if (this.#pendingExecution?.command === 'revert') {
+      this.#reconcilePosition()
+    }
+
     if (this.#position > 0) {
       // Discard any entries between the start of the stack and the current position.
       this.#stack.splice(0, this.#position, entry)
