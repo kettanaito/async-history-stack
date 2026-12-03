@@ -82,3 +82,18 @@ it('keeps the entry whose pending undo was aborted by a push', async () => {
   await expect.soft(history.undo()).resolves.toBe(true)
   expect(writer.word).toBe('')
 })
+
+it('pushes entries in environments without "crypto.randomUUID"', async () => {
+  // E.g. browsers do not expose it in non-secure contexts.
+  vi.stubGlobal('crypto', {})
+
+  try {
+    const history = new HistoryStack({ limit: 5 })
+    const writer = createTypewriter()
+
+    await history.push(writer.type('o'))
+    expect(writer.word).toBe('o')
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})

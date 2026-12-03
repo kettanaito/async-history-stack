@@ -515,7 +515,6 @@ class HistoryStackEntry {
   #applyFn: HistoryStackApplyFunction
   #revertFn: HistoryStackRevertFunction | null
 
-  public id: string
   public aborted: boolean
   public readyState: HistoryStackReadyState
   public onReadyStateChange?: (this: HistoryStackEntry) => void
@@ -530,7 +529,6 @@ class HistoryStackEntry {
   public applied: boolean
 
   constructor(applyFn: HistoryStackApplyFunction) {
-    this.id = crypto.randomUUID()
     this.#controller = null
     this.#applyFn = applyFn
     this.#revertFn = null
