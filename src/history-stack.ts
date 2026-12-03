@@ -23,7 +23,6 @@ export interface HistoryStackInit {
 export class HistoryStack {
   #stack: Array<HistoryStackEntry>
   #size: number
-  #position: number
   #pendingExecution?: PendingExecution
   #latestTimestamp: number
   #batchWindow: number
@@ -46,7 +45,6 @@ export class HistoryStack {
     this.#onChange = init.onChange
 
     this.#stack = []
-    this.#position = 0
     this.#latestTimestamp = 0
 
     this.#pendingBatch = []
@@ -125,20 +123,13 @@ export class HistoryStack {
    * @returns True if the change has been undone, false otherwise.
    */
   public async undo(): Promise<boolean> {
-    if (this.#stack.length === 0) {
+    const entry = this.#stack[this.#getPosition()]
+
+    if (!entry) {
       return false
     }
 
-    // Wait for the redo to decrease the position, otherwise ignore.
-    if (this.#position === this.#stack.length) {
-      return false
-    }
-
-    const entryPosition =
-      this.#position === -1 ? ++this.#position : this.#position
-    this.#position++
-
-    return this.#execute('revert', entryPosition)
+    return this.#execute('revert', entry)
   }
 
   /**
@@ -146,19 +137,13 @@ export class HistoryStack {
    * @returns `true` if the change has been redone, `false` otherwise.
    */
   public async redo(): Promise<boolean> {
-    if (this.#stack.length === 0) {
+    const entry = this.#stack[this.#getPosition() - 1]
+
+    if (!entry) {
       return false
     }
 
-    // Prevent the position from going lower than -1.
-    this.#position = Math.max(-1, this.#position - 1)
-
-    // Wait for undo to increase the position, otherwise ignore.
-    if (this.#position === -1) {
-      return false
-    }
-
-    return this.#execute('apply', this.#position)
+    return this.#execute('apply', entry)
   }
 
   /**
@@ -293,125 +278,103 @@ export class HistoryStack {
 
     this.#stack.unshift(entry)
 
-    // Reset to the start of the stack and execute the new entry immediately.
-    this.#position = 0
-
-    await this.#execute('apply', this.#position)
+    await this.#execute('apply', entry)
   }
 
-  async #execute(
-    command: 'apply' | 'revert',
-    position: number,
-  ): Promise<boolean> {
-    invariant(
-      position >= 0 && position <= this.#stack.length - 1,
-      'Failed to execute history stack entry at position "%d": position is out of range',
-      position,
-    )
+  /**
+   * Get the position of the entry to undo next.
+   * The entry to redo next is the one right before it.
+   */
+  #getPosition(): number {
+    const pendingExecution = this.#pendingExecution
 
-    const entry = this.#stack[position]
+    /**
+     * @note While there are pending executions, the position is relative
+     * to the latest of them: a pending undo is followed by the next entry
+     * while a pending redo or push is the next one to be undone itself.
+     */
+    if (pendingExecution) {
+      const pendingPosition = this.#stack.indexOf(pendingExecution.entry)
 
-    invariant(
-      entry != null,
-      'Failed to execute history stack entry at position "%d": no entry at position',
-      position,
-    )
-
-    if (this.#pendingExecution) {
-      if (this.#pendingExecution.command === command) {
-        // Handle a skipped entry when another entry tries to chain after it.
-        if (this.#pendingExecution.entry.skipped) {
-          this.#removeEntry(this.#pendingExecution.entry)
-        }
-
-        const chain = this.#pendingExecution.chain
-        const previousPromise = this.#pendingExecution.promise
-        const chainedPromise = previousPromise
-          .then(
-            (completed) => completed,
-            /**
-             * @note A failed apply must not block subsequent, unrelated
-             * entries. A failed revert halts the chain since the state
-             * it left behind is unknown.
-             */
-            () => command === 'apply',
-          )
-          .then(async (completed) => {
-            // Never execute entries whose chain was aborted while
-            // they were waiting for their turn.
-            if (!completed || chain.aborted) {
-              return false
-            }
-
-            chain.activeEntry = entry
-
-            const result =
-              command === 'apply' ? await entry.apply() : await entry.revert()
-
-            if (entry.skipped) {
-              this.#removeEntry(entry)
-            } else {
-              this.#onChange?.()
-            }
-
-            return result
-          })
-
-        chainedPromise.catch(() => {
-          if (command === 'apply') {
-            this.#removeEntry(entry)
-          }
-        })
-
-        this.#trackExecution({ command, entry, promise: chainedPromise, chain })
-        return chainedPromise
-      }
-
-      this.#abortExecutionChain(this.#pendingExecution.chain)
+      return pendingExecution.command === 'revert'
+        ? pendingPosition + 1
+        : pendingPosition
     }
 
-    const chain: ExecutionChain = { aborted: false, activeEntry: entry }
-    const execute = async () => {
-      if (chain.aborted) {
+    const position = this.#stack.findIndex((entry) => {
+      return entry.applied
+    })
+
+    return position === -1 ? this.#stack.length : position
+  }
+
+  #execute(
+    command: 'apply' | 'revert',
+    entry: HistoryStackEntry,
+  ): Promise<boolean> {
+    const pendingExecution = this.#pendingExecution
+    const isInterrupting =
+      pendingExecution != null && pendingExecution.command !== command
+
+    if (isInterrupting) {
+      this.#abortExecutionChain(pendingExecution.chain)
+    }
+
+    const chain: ExecutionChain =
+      pendingExecution && !isInterrupting
+        ? pendingExecution.chain
+        : { aborted: false, activeEntry: entry }
+
+    const execute = async (canExecute: boolean): Promise<boolean> => {
+      // Never execute entries whose chain was aborted while
+      // they were waiting for their turn.
+      if (!canExecute || chain.aborted) {
         return false
       }
 
-      return command === 'apply' ? entry.apply() : entry.revert()
+      chain.activeEntry = entry
+
+      const result =
+        command === 'apply' ? await entry.apply() : await entry.revert()
+
+      if (entry.skipped) {
+        /**
+         * Delete history entries that were skipped
+         * (i.e. returned `null` instead of the revert function).
+         */
+        this.#removeEntry(entry)
+      } else {
+        this.#onChange?.()
+      }
+
+      return result
     }
 
     /**
-     * @note Let the aborted execution settle first so the opposite
-     * commands never overlap and act on what has actually happened.
+     * @note Executions run one after another. An execution interrupting
+     * the opposite command lets the aborted one settle first, then acts
+     * on what has actually happened.
      */
-    const promise = this.#pendingExecution
-      ? this.#pendingExecution.promise.then(execute, execute)
-      : execute()
-    this.#trackExecution({ command, entry, promise, chain })
-
-    promise.then(
-      () => {
-        if (entry.skipped) {
+    const promise = pendingExecution
+      ? pendingExecution.promise.then(
+          (completed) => execute(isInterrupting || completed),
           /**
-           * Delete history entries that were skipped
-           * (i.e. returned `null` instead of the revert function).
-           * @note Remove the entry by identity: by the time a slow
-           * skipped entry settles, `position` may point at an entry
-           * pushed after it.
+           * @note A failed apply must not block subsequent, unrelated
+           * entries. A failed revert halts the chain since the state
+           * it left behind is unknown.
            */
-          this.#removeEntry(entry)
-          return
-        }
+          () => execute(isInterrupting || command === 'apply'),
+        )
+      : execute(true)
 
-        this.#onChange?.()
-      },
-      () => {
-        // A failed apply never happened: remove its entry from the history.
-        if (command === 'apply') {
-          this.#removeEntry(entry)
-        }
-      },
-    )
+    promise.catch(() => {
+      // A failed apply never happened: remove its entry from the history.
+      if (command === 'apply') {
+        this.#removeEntry(entry)
+      }
+    })
 
+    this.#trackExecution({ command, entry, promise, chain })
     return promise
   }
 
@@ -427,39 +390,9 @@ export class HistoryStack {
       if (this.#pendingExecution === execution) {
         this.#pendingExecution = undefined
       }
-
-      if (!this.#pendingExecution) {
-        this.#reconcilePosition()
-      }
     }
 
     execution.promise.then(settleListener, settleListener)
-  }
-
-  /**
-   * Derive the position from the entries that have actually been
-   * reverted. `undo()`/`redo()` move the position optimistically to
-   * target queued executions; an aborted or cancelled execution leaves
-   * the optimistic position counting changes that never happened.
-   */
-  #reconcilePosition(): void {
-    let revertedCount = 0
-
-    for (const entry of this.#stack) {
-      // Skipped entries are pending removal from the stack
-      // and must not count as reverted.
-      if (entry.skipped) {
-        continue
-      }
-
-      if (entry.applied) {
-        break
-      }
-
-      revertedCount++
-    }
-
-    this.#position = revertedCount
   }
 
   /**
