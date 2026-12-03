@@ -21,3 +21,18 @@ it('discards the oldest entries past the limit', async () => {
   await expect(history.undo()).resolves.toBe(false)
   expect(writer.word).toBe('1')
 })
+
+it('does not count the discarded redo history toward the limit', async () => {
+  const history = new HistoryStack({ limit: 2 })
+  const writer = createTypewriter()
+
+  await history.push(writer.type('1'))
+  await history.push(writer.type('2'))
+  await history.undo()
+  await history.push(writer.type('3'))
+  expect(history.size).toBe(2)
+
+  await expect(history.undo()).resolves.toBe(true)
+  await expect(history.undo()).resolves.toBe(true)
+  expect(writer.word).toBe('')
+})

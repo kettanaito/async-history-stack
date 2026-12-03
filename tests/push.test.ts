@@ -97,3 +97,54 @@ it('pushes entries in environments without "crypto.randomUUID"', async () => {
     vi.unstubAllGlobals()
   }
 })
+
+it('keeps the redo history if the pushed entry is skipped', async () => {
+  const history = new HistoryStack({ limit: 5 })
+  const writer = createTypewriter()
+
+  await history.push(writer.type('1'))
+  await history.undo()
+
+  await history.push(() => null)
+  expect(history.size).toBe(1)
+  expect(history.canRedo()).toBe(true)
+
+  await expect(history.redo()).resolves.toBe(true)
+  expect(writer.word).toBe('1')
+})
+
+it('keeps the redo history if the pushed entry throws', async () => {
+  const history = new HistoryStack({ limit: 5 })
+  const writer = createTypewriter()
+
+  await history.push(writer.type('1'))
+  await history.undo()
+
+  await expect(
+    history.push(() => {
+      throw new Error('boom')
+    }),
+  ).rejects.toThrow('boom')
+  expect(history.size).toBe(1)
+  expect(history.canRedo()).toBe(true)
+
+  await expect(history.redo()).resolves.toBe(true)
+  expect(writer.word).toBe('1')
+})
+
+it('discards the redo history before notifying about the pushed entry', async () => {
+  const canRedo = vi.fn<(value: boolean) => void>()
+  const history = new HistoryStack({
+    limit: 5,
+    onChange: () => canRedo(history.canRedo()),
+  })
+  const writer = createTypewriter()
+
+  await history.push(writer.type('1'))
+  await history.undo()
+  canRedo.mockClear()
+
+  await history.push(writer.type('2'))
+  expect(canRedo.mock.calls).toEqual([[false]])
+  expect(history.size).toBe(1)
+})

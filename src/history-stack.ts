@@ -282,27 +282,16 @@ export class HistoryStack {
       if (entry.timestamp > this.#latestTimestamp) {
         this.#latestTimestamp = entry.timestamp
       }
+
+      if (entry.applied) {
+        this.#discardRedoEntries(entry)
+
+        // Keep the stack within the desired size.
+        this.#stack.splice(this.#size)
+      }
     }
 
-    /**
-     * @note This push aborts any pending undos. Forget their optimistic
-     * position so only the entries actually reverted get discarded.
-     */
-    if (this.#pendingExecution?.command === 'revert') {
-      this.#reconcilePosition()
-    }
-
-    if (this.#position > 0) {
-      // Discard any entries between the start of the stack and the current position.
-      this.#stack.splice(0, this.#position, entry)
-    } else {
-      this.#stack.unshift(entry)
-    }
-
-    // Keep the stack within the desired size.
-    if (this.#stack.length > this.#size) {
-      this.#stack.splice(this.#size)
-    }
+    this.#stack.unshift(entry)
 
     // Reset to the start of the stack and execute the new entry immediately.
     this.#position = 0
@@ -482,6 +471,23 @@ export class HistoryStack {
 
     if (chain.activeEntry.readyState !== HistoryStackEntry.DONE) {
       chain.activeEntry.abort()
+    }
+  }
+
+  /**
+   * Discard the reverted entries that the given applied entry follows.
+   * @note This is done once the entry is applied, not when it is pushed.
+   * A skipped, failed, or aborted push must leave the redo history intact.
+   */
+  #discardRedoEntries(entry: HistoryStackEntry): void {
+    const entryIndex = this.#stack.indexOf(entry)
+
+    if (entryIndex === -1) {
+      return
+    }
+
+    while (this.#stack[entryIndex + 1]?.applied === false) {
+      this.#stack.splice(entryIndex + 1, 1)
     }
   }
 
