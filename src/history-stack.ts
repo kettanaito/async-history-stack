@@ -337,7 +337,9 @@ export class HistoryStack {
             const result =
               command === 'apply' ? await entry.apply() : await entry.revert()
 
-            if (!entry.skipped) {
+            if (entry.skipped) {
+              this.#removeEntry(entry)
+            } else {
               this.#onChange?.()
             }
 
