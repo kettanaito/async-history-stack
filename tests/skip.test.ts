@@ -93,3 +93,26 @@ it('respects skippable entries when composing entries', async () => {
   await expect.soft(history.redo()).resolves.toBe(false)
   expect(writer.word).toBe('13')
 })
+
+it('removes a skipped entry pushed while another push is pending', async () => {
+  const history = new HistoryStack({ limit: 5 })
+  const writer = createTypewriter()
+
+  const pendingPush = history.push(async (args) => {
+    await setTimeout(10)
+    return writer.type('1')(args)
+  })
+
+  // Pushed while the previous entry is still pending.
+  const pendingSkip = history.push(() => null)
+
+  await pendingPush
+  await pendingSkip
+
+  expect.soft(history.size).toBe(1)
+  expect(writer.word).toBe('1')
+
+  // Undoing the changes ignores the skipped entry.
+  await expect.soft(history.undo()).resolves.toBe(true)
+  expect(writer.word).toBe('')
+})

@@ -23,7 +23,6 @@ export interface HistoryStackInit {
 export class HistoryStack {
   #stack: Array<HistoryStackEntry>
   #size: number
-  #position: number
   #pendingExecution?: PendingExecution
   #latestTimestamp: number
   #batchWindow: number
@@ -35,12 +34,17 @@ export class HistoryStack {
   #onChange?: () => void
 
   constructor(init: HistoryStackInit) {
+    invariant(
+      init.limit >= 1,
+      'Failed to create a history stack: expected "limit" to be a positive number but got %s',
+      init.limit,
+    )
+
     this.#size = init.limit
     this.#batchWindow = init.autoMergeWithin ?? 0
     this.#onChange = init.onChange
 
     this.#stack = []
-    this.#position = 0
     this.#latestTimestamp = 0
 
     this.#pendingBatch = []
@@ -119,20 +123,13 @@ export class HistoryStack {
    * @returns True if the change has been undone, false otherwise.
    */
   public async undo(): Promise<boolean> {
-    if (this.#stack.length === 0) {
+    const entry = this.#stack[this.#getPosition()]
+
+    if (!entry) {
       return false
     }
 
-    // Wait for the redo to decrease the position, otherwise ignore.
-    if (this.#position === this.#stack.length) {
-      return false
-    }
-
-    const entryPosition =
-      this.#position === -1 ? ++this.#position : this.#position
-    this.#position++
-
-    return this.#execute('revert', entryPosition)
+    return this.#execute('revert', entry)
   }
 
   /**
@@ -140,19 +137,13 @@ export class HistoryStack {
    * @returns `true` if the change has been redone, `false` otherwise.
    */
   public async redo(): Promise<boolean> {
-    if (this.#stack.length === 0) {
+    const entry = this.#stack[this.#getPosition() - 1]
+
+    if (!entry) {
       return false
     }
 
-    // Prevent the position from going lower than -1.
-    this.#position = Math.max(-1, this.#position - 1)
-
-    // Wait for undo to increase the position, otherwise ignore.
-    if (this.#position === -1) {
-      return false
-    }
-
-    return this.#execute('apply', this.#position)
+    return this.#execute('apply', entry)
   }
 
   /**
@@ -196,16 +187,37 @@ export class HistoryStack {
     return async ({ signal }) => {
       const reverts: Array<HistoryStackRevertFunction> = []
 
-      for (const applyFn of applyFns) {
-        if (signal.aborted) {
-          break
-        }
+      const revertMerged = async () => {
+        /**
+         * @note Merged changes are reverted as a whole. Never abort
+         * the revert mid-way since that leaves a partial change behind.
+         */
+        const { signal } = new AbortController()
 
-        const revertFn = await applyFn({ signal })
-
-        if (revertFn != null) {
-          reverts.push(revertFn)
+        /**
+         * @note Revert the changes in the same, NOT reversed order.
+         * This ensures that order-sensitive operations are reverted correctly
+         * (e.g. first applied -> first reversed).
+         */
+        for (let i = 0; i < reverts.length; i++) {
+          await reverts[i]({ signal })
         }
+      }
+
+      try {
+        for (const applyFn of applyFns) {
+          const revertFn = await applyFn({ signal })
+
+          if (revertFn != null) {
+            reverts.push(revertFn)
+          }
+
+          signal.throwIfAborted()
+        }
+      } catch (error) {
+        // A failed or aborted merge must not leave its applied children behind.
+        await revertMerged()
+        throw error
       }
 
       // Skip the merged entry if none of its children produced a change.
@@ -213,20 +225,7 @@ export class HistoryStack {
         return null
       }
 
-      return async ({ signal }) => {
-        /**
-         * @note Revert the changes in the same, NOT reversed order.
-         * This ensures that order-sensitive operations are reverted correctly
-         * (e.g. first applied -> first reversed).
-         */
-        for (let i = 0; i < reverts.length; i++) {
-          if (signal.aborted) {
-            break
-          }
-
-          await reverts[i]({ signal })
-        }
-      }
+      return revertMerged
     }
   }
 
@@ -268,123 +267,114 @@ export class HistoryStack {
       if (entry.timestamp > this.#latestTimestamp) {
         this.#latestTimestamp = entry.timestamp
       }
+
+      if (entry.applied) {
+        this.#discardRedoEntries(entry)
+
+        // Keep the stack within the desired size.
+        this.#stack.splice(this.#size)
+      }
     }
 
-    if (this.#position > 0) {
-      // Discard any entries between the start of the stack and the current position.
-      this.#stack.splice(0, this.#position, entry)
-    } else {
-      this.#stack.unshift(entry)
-    }
+    this.#stack.unshift(entry)
 
-    // Keep the stack within the desired size.
-    if (this.#stack.length > this.#size) {
-      this.#stack.splice(this.#size)
-    }
-
-    // Reset to the start of the stack and execute the new entry immediately.
-    this.#position = 0
-
-    await this.#execute('apply', this.#position)
+    await this.#execute('apply', entry)
   }
 
-  async #execute(
-    command: 'apply' | 'revert',
-    position: number,
-  ): Promise<boolean> {
-    invariant(
-      position >= 0 && position <= this.#stack.length - 1,
-      'Failed to execute history stack entry at position "%d": position is out of range',
-      position,
-    )
+  /**
+   * Get the position of the entry to undo next.
+   * The entry to redo next is the one right before it.
+   */
+  #getPosition(): number {
+    const pendingExecution = this.#pendingExecution
 
-    const entry = this.#stack[position]
+    /**
+     * @note While there are pending executions, the position is relative
+     * to the latest of them: a pending undo is followed by the next entry
+     * while a pending redo or push is the next one to be undone itself.
+     */
+    if (pendingExecution) {
+      const pendingPosition = this.#stack.indexOf(pendingExecution.entry)
 
-    invariant(
-      entry != null,
-      'Failed to execute history stack entry at position "%d": no entry at position',
-      position,
-    )
-
-    if (this.#pendingExecution) {
-      if (this.#pendingExecution.command === command) {
-        // Handle a skipped entry when another entry tries to chain after it.
-        if (this.#pendingExecution.entry.skipped) {
-          this.#removeEntry(this.#pendingExecution.entry)
-        }
-
-        const chain = this.#pendingExecution.chain
-        const previousPromise = this.#pendingExecution.promise
-        const chainedPromise = previousPromise
-          .then(
-            (completed) => completed,
-            /**
-             * @note A failed apply must not block subsequent, unrelated
-             * entries. A failed revert halts the chain since the state
-             * it left behind is unknown.
-             */
-            () => command === 'apply',
-          )
-          .then(async (completed) => {
-            // Never execute entries whose chain was aborted while
-            // they were waiting for their turn.
-            if (!completed || chain.aborted) {
-              return false
-            }
-
-            chain.activeEntry = entry
-
-            const result =
-              command === 'apply' ? await entry.apply() : await entry.revert()
-
-            if (!entry.skipped) {
-              this.#onChange?.()
-            }
-
-            return result
-          })
-
-        chainedPromise.catch(() => {
-          if (command === 'apply') {
-            this.#removeEntry(entry)
-          }
-        })
-
-        this.#trackExecution({ command, entry, promise: chainedPromise, chain })
-        return chainedPromise
-      }
-
-      this.#abortExecutionChain(this.#pendingExecution.chain)
+      return pendingExecution.command === 'revert'
+        ? pendingPosition + 1
+        : pendingPosition
     }
 
-    const chain: ExecutionChain = { aborted: false, activeEntry: entry }
-    const promise = command === 'apply' ? entry.apply() : entry.revert()
-    this.#trackExecution({ command, entry, promise, chain })
+    const position = this.#stack.findIndex((entry) => {
+      return entry.applied
+    })
 
-    promise.then(
-      () => {
-        if (entry.skipped) {
-          /**
-           * Delete history entries that were skipped
-           * (i.e. returned `null` instead of the revert function).
-           * @note Remove the entry by identity: by the time a slow
-           * skipped entry settles, `position` may point at an entry
-           * pushed after it.
-           */
-          this.#removeEntry(entry)
-          return
-        }
+    return position === -1 ? this.#stack.length : position
+  }
 
+  #execute(
+    command: 'apply' | 'revert',
+    entry: HistoryStackEntry,
+  ): Promise<boolean> {
+    const pendingExecution = this.#pendingExecution
+    const isInterrupting =
+      pendingExecution != null && pendingExecution.command !== command
+
+    if (isInterrupting) {
+      this.#abortExecutionChain(pendingExecution.chain)
+    }
+
+    const chain: ExecutionChain =
+      pendingExecution && !isInterrupting
+        ? pendingExecution.chain
+        : { aborted: false, activeEntry: entry }
+
+    const execute = async (canExecute: boolean): Promise<boolean> => {
+      // Never execute entries whose chain was aborted while
+      // they were waiting for their turn.
+      if (!canExecute || chain.aborted) {
+        return false
+      }
+
+      chain.activeEntry = entry
+
+      const result =
+        command === 'apply' ? await entry.apply() : await entry.revert()
+
+      if (entry.skipped) {
+        /**
+         * Delete history entries that were skipped
+         * (i.e. returned `null` instead of the revert function).
+         */
+        this.#removeEntry(entry)
+      } else {
         this.#onChange?.()
-      },
-      () => {
-        // A failed apply never happened: remove its entry from the history.
-        if (command === 'apply') {
-          this.#removeEntry(entry)
-        }
-      },
-    )
+      }
 
+      return result
+    }
+
+    /**
+     * @note Executions run one after another. An execution interrupting
+     * the opposite command lets the aborted one settle first, then acts
+     * on what has actually happened.
+     */
+    const promise = pendingExecution
+      ? pendingExecution.promise.then(
+          (completed) => execute(isInterrupting || completed),
+          /**
+           * @note A failed apply must not block subsequent, unrelated
+           * entries. A failed revert halts the chain since the state
+           * it left behind is unknown.
+           */
+          () => execute(isInterrupting || command === 'apply'),
+        )
+      : execute(true)
+
+    promise.catch(() => {
+      // A failed apply never happened: remove its entry from the history.
+      if (command === 'apply') {
+        this.#removeEntry(entry)
+      }
+    })
+
+    this.#trackExecution({ command, entry, promise, chain })
     return promise
   }
 
@@ -400,39 +390,9 @@ export class HistoryStack {
       if (this.#pendingExecution === execution) {
         this.#pendingExecution = undefined
       }
-
-      if (!this.#pendingExecution) {
-        this.#reconcilePosition()
-      }
     }
 
     execution.promise.then(settleListener, settleListener)
-  }
-
-  /**
-   * Derive the position from the entries that have actually been
-   * reverted. `undo()`/`redo()` move the position optimistically to
-   * target queued executions; an aborted or cancelled execution leaves
-   * the optimistic position counting changes that never happened.
-   */
-  #reconcilePosition(): void {
-    let revertedCount = 0
-
-    for (const entry of this.#stack) {
-      // Skipped entries are pending removal from the stack
-      // and must not count as reverted.
-      if (entry.skipped) {
-        continue
-      }
-
-      if (entry.applied) {
-        break
-      }
-
-      revertedCount++
-    }
-
-    this.#position = revertedCount
   }
 
   /**
@@ -444,6 +404,23 @@ export class HistoryStack {
 
     if (chain.activeEntry.readyState !== HistoryStackEntry.DONE) {
       chain.activeEntry.abort()
+    }
+  }
+
+  /**
+   * Discard the reverted entries that the given applied entry follows.
+   * @note This is done once the entry is applied, not when it is pushed.
+   * A skipped, failed, or aborted push must leave the redo history intact.
+   */
+  #discardRedoEntries(entry: HistoryStackEntry): void {
+    const entryIndex = this.#stack.indexOf(entry)
+
+    if (entryIndex === -1) {
+      return
+    }
+
+    while (this.#stack[entryIndex + 1]?.applied === false) {
+      this.#stack.splice(entryIndex + 1, 1)
     }
   }
 
@@ -497,7 +474,11 @@ class HistoryStackEntry {
   #applyFn: HistoryStackApplyFunction
   #revertFn: HistoryStackRevertFunction | null
 
-  public id: string
+  /**
+   * Whether the latest apply/revert was aborted and still ran to the end.
+   * Such a function is treated as completed by the opposite command.
+   * A function that throws when aborted has cancelled itself instead.
+   */
   public aborted: boolean
   public readyState: HistoryStackReadyState
   public onReadyStateChange?: (this: HistoryStackEntry) => void
@@ -512,7 +493,6 @@ class HistoryStackEntry {
   public applied: boolean
 
   constructor(applyFn: HistoryStackApplyFunction) {
-    this.id = crypto.randomUUID()
     this.#controller = null
     this.#applyFn = applyFn
     this.#revertFn = null
@@ -525,6 +505,11 @@ class HistoryStackEntry {
   }
 
   public async apply(): Promise<boolean> {
+    // Nothing to apply unless this entry was reverted or its revert was aborted.
+    if (this.applied && !this.aborted) {
+      return false
+    }
+
     if (this.#controller && this.readyState !== HistoryStackEntry.DONE) {
       this.abort()
     }
@@ -560,11 +545,24 @@ class HistoryStackEntry {
     await Promise.try(async () => {
       return this.#applyFn({ signal: controller.signal })
     })
-      .then((revertFn) => {
-        this.#revertFn = revertFn
-      })
+      .then(
+        (revertFn) => {
+          if (!controller.signal.aborted) {
+            this.#revertFn = revertFn
+            return
+          }
+
+          // An aborted apply that produced no change has cancelled itself.
+          if (revertFn == null) {
+            this.aborted = false
+          }
+        },
+        (error) => {
+          this.#cancel(controller.signal, error)
+        },
+      )
       .finally(async () => {
-        if (this.#revertFn == null) {
+        if (this.#revertFn == null && !controller.signal.aborted) {
           controller.signal.removeEventListener('abort', abortListener)
           pendingResult.resolve(!controller.signal.aborted)
           this.#setReadyState(HistoryStackEntry.DONE)
@@ -592,6 +590,11 @@ class HistoryStackEntry {
   }
 
   public async revert(): Promise<boolean> {
+    // Nothing to revert unless this entry was applied or its apply was aborted.
+    if (!this.applied && !this.aborted) {
+      return false
+    }
+
     if (this.#controller && this.readyState !== HistoryStackEntry.DONE) {
       this.abort()
     }
@@ -629,19 +632,35 @@ class HistoryStackEntry {
 
     await Promise.try(async () => {
       return revertFn({ signal: controller.signal })
-    }).finally(() => {
-      if (!controller.signal.aborted) {
-        this.applied = false
-      }
-
-      pendingResult.resolve(!controller.signal.aborted)
-
-      if (this.#controller === controller) {
-        this.#controller = null
-      }
     })
+      .catch((error) => {
+        this.#cancel(controller.signal, error)
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          this.applied = false
+        }
+
+        pendingResult.resolve(!controller.signal.aborted)
+
+        if (this.#controller === controller) {
+          this.#controller = null
+        }
+      })
 
     return pendingResult.promise
+  }
+
+  /**
+   * Treat the function that threw after being aborted as cancelled:
+   * its change never happened so there is nothing to undo or redo.
+   */
+  #cancel(signal: AbortSignal, error: unknown): void {
+    if (!signal.aborted) {
+      throw error
+    }
+
+    this.aborted = false
   }
 
   #setReadyState(nextReadyState: HistoryStackReadyState): void {

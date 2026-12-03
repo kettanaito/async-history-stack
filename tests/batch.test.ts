@@ -75,3 +75,18 @@ it('cancels a pending batch when the stack is cleared with abort', async () => {
   expect(value).toBe(0)
   expect(history.size).toBe(0)
 })
+
+it('reverts the applied batched pushes if a later push throws', async () => {
+  const history = new HistoryStack({ limit: 5, autoMergeWithin: 10 })
+  const writer = createTypewriter()
+
+  await Promise.allSettled([
+    history.push(writer.type('1')),
+    history.push(() => {
+      throw new Error('boom')
+    }),
+  ])
+
+  expect(writer.word, 'Must not keep a partially applied change').toBe('')
+  expect(history.size).toBe(0)
+})
