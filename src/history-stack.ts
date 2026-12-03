@@ -541,6 +541,11 @@ class HistoryStackEntry {
   }
 
   public async apply(): Promise<boolean> {
+    // Nothing to apply unless this entry was reverted or its revert was aborted.
+    if (this.applied && !this.aborted) {
+      return false
+    }
+
     if (this.#controller && this.readyState !== HistoryStackEntry.DONE) {
       this.abort()
     }
@@ -608,6 +613,11 @@ class HistoryStackEntry {
   }
 
   public async revert(): Promise<boolean> {
+    // Nothing to revert unless this entry was applied or its apply was aborted.
+    if (!this.applied && !this.aborted) {
+      return false
+    }
+
     if (this.#controller && this.readyState !== HistoryStackEntry.DONE) {
       this.abort()
     }

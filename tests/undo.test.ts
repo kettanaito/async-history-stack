@@ -152,15 +152,17 @@ it('cancels queued undos when redo is fired', async () => {
   await expect
     .soft(queuedUndo, 'Must cancel the queued undo')
     .resolves.toBe(false)
-  await expect.soft(redo).resolves.toBe(true)
+  await expect
+    .soft(redo, 'Must not redo "a" since it was never undone')
+    .resolves.toBe(false)
 
   // Let any stray executions surface.
   await setTimeout(30)
 
   expect(
     log,
-    'Must not execute the cancelled queued revert of "a"',
-  ).toEqual(['apply:a', 'revert:b:aborted'])
+    'Must not execute the cancelled queued revert of "a" or re-apply it',
+  ).toEqual(['revert:b:aborted'])
 })
 
 it('undoes the top-most applied entry after an aborted undo', async () => {

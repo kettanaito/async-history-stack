@@ -1,5 +1,5 @@
 import { setTimeout } from 'node:timers/promises'
-import { HistoryStack } from '../src'
+import { HistoryStack, type HistoryStackApplyFunction } from '../src'
 import { createTypewriter } from './utils'
 
 it('resolves to false if there is nothing to undo', async () => {
@@ -241,4 +241,47 @@ it('redoes after multiple out-of-bounds undos', async () => {
 
   await expect(history.redo()).resolves.toBe(true)
   expect(writer.word).toBe('one')
+})
+
+it('does not revert a queued redo when undo is fired', async () => {
+  const history = new HistoryStack({ limit: 5 })
+  const writer = createTypewriter()
+
+  const createEntry = (value: string): HistoryStackApplyFunction => {
+    return async (args) => {
+      await setTimeout(10)
+
+      if (args.signal.aborted) {
+        return () => {}
+      }
+
+      return writer.type(value)(args)
+    }
+  }
+
+  await history.push(createEntry('1'))
+  await history.push(createEntry('2'))
+  await history.undo()
+  await history.undo()
+  expect(writer.word).toBe('')
+
+  // Redo "1" (slow), queue the redo of "2", then immediately undo.
+  const firstRedo = history.redo()
+  const queuedRedo = history.redo()
+  const undo = history.undo()
+
+  await expect.soft(firstRedo, 'Must abort the redo in flight').resolves.toBe(false)
+  await expect.soft(queuedRedo, 'Must cancel the queued redo').resolves.toBe(false)
+  await expect
+    .soft(undo, 'Must not revert "2" since it was never redone')
+    .resolves.toBe(false)
+
+  // Let the aborted apply settle.
+  await setTimeout(15)
+  expect(writer.word).toBe('')
+
+  // Both entries remain redoable.
+  await expect.soft(history.redo()).resolves.toBe(true)
+  await expect.soft(history.redo()).resolves.toBe(true)
+  expect(writer.word).toBe('12')
 })
